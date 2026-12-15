@@ -72,6 +72,7 @@ async fn main() -> Result<()> {
                 mode,
                 rerank: None,
                 expand: None,
+                prefix: None,
             };
             for h in app.search(request).await? {
                 println!("{:.4}  [[{}]]  {:?}", h.score, h.reference, h.ranks);

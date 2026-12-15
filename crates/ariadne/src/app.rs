@@ -51,6 +51,10 @@ pub struct SearchRequest {
     /// `"file"` to return the rest of the top hit's file when it is short (parent-document
     /// retrieval); omitted or `"none"` for single sections.
     pub expand: Option<String>,
+    /// Restrict the search to indexed paths starting with this string, the same plain
+    /// prefix the file listing matches. A file path scopes to one document; a folder
+    /// path, to a group. Scoped searches lift the one-hit-per-document cap (#176).
+    pub prefix: Option<String>,
 }
 
 impl SearchRequest {
@@ -60,6 +64,13 @@ impl SearchRequest {
             return Err(AppError::BadRequest(format!(
                 "query must be 1 to {MAX_QUERY_CHARS} characters"
             )));
+        }
+        if let Some(prefix) = self.prefix.as_deref() {
+            if prefix.chars().count() > MAX_PATH_CHARS {
+                return Err(AppError::BadRequest(format!(
+                    "prefix must be at most {MAX_PATH_CHARS} characters"
+                )));
+            }
         }
         let k = validate_k(self.k)?;
         let mode = match self.mode.as_deref() {
@@ -78,7 +89,8 @@ impl SearchRequest {
             }
         };
         let opts = SearchOptions::new(k, mode, self.rerank.unwrap_or(DEFAULT_RERANK))
-            .with_expand_file(expand_file);
+            .with_expand_file(expand_file)
+            .with_prefix(self.prefix);
         Ok((query, opts))
     }
 }
@@ -490,6 +502,45 @@ pub(crate) mod tests {
             hits[0].reference,
             "systems/fabrication/qidi#Network Placement"
         );
+    }
+
+    #[tokio::test]
+    async fn search_prefix_validates_and_scopes() {
+        let f = fixture();
+        // A prefix longer than the path cap is a bad request, like an overlong path.
+        assert!(matches!(
+            f.app
+                .search(SearchRequest {
+                    prefix: Some("x".repeat(MAX_PATH_CHARS + 1)),
+                    ..req("moonraker")
+                })
+                .await,
+            Err(AppError::BadRequest(_))
+        ));
+        // The prefix scopes the search to the indexed paths it matches.
+        let hits = f
+            .app
+            .search(SearchRequest {
+                prefix: Some("systems/fabrication/qidi.md".into()),
+                ..req("moonraker")
+            })
+            .await
+            .unwrap();
+        assert!(!hits.is_empty());
+        assert!(
+            hits.iter().all(|h| h.path == "systems/fabrication/qidi.md"),
+            "{hits:?}"
+        );
+        // A prefix that matches nothing is an empty result, not an error.
+        let none = f
+            .app
+            .search(SearchRequest {
+                prefix: Some("nowhere/".into()),
+                ..req("moonraker")
+            })
+            .await
+            .unwrap();
+        assert!(none.is_empty());
     }
 
     #[tokio::test]

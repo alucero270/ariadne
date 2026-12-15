@@ -117,6 +117,9 @@ struct SearchParams {
     mode: Option<String>,
     rerank: Option<bool>,
     expand: Option<String>,
+    /// Restrict the search to indexed paths starting with this string, the same plain
+    /// prefix the file listing matches (#176).
+    prefix: Option<String>,
 }
 
 async fn search(
@@ -131,6 +134,7 @@ async fn search(
             mode: p.mode,
             rerank: p.rerank,
             expand: p.expand,
+            prefix: p.prefix,
         })
         .await?;
     Ok(Json(json!({ "results": hits })))
@@ -418,6 +422,34 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn search_route_scopes_with_a_prefix() {
+        let f = fixture();
+        let router = router(f.app.clone(), None);
+        let (status, body) =
+            send(&router, "GET", "/search?q=moonraker&prefix=systems/", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let results = body["results"].as_array().unwrap();
+        assert!(!results.is_empty(), "{body}");
+        assert!(
+            results
+                .iter()
+                .all(|h| h["path"].as_str().unwrap().starts_with("systems/")),
+            "{body}"
+        );
+
+        // A prefix that matches nothing is an empty result, not an error.
+        let (status, body) =
+            send(&router, "GET", "/search?q=moonraker&prefix=nowhere/", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["results"].as_array().unwrap().is_empty(), "{body}");
+
+        // An overlong prefix is a bad request, like every other oversized input.
+        let long = "y".repeat(crate::app::MAX_PATH_CHARS + 1);
+        let (status, _) = send(&router, "GET", &format!("/search?q=x&prefix={long}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[test]

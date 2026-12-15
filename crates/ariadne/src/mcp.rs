@@ -78,12 +78,13 @@ fn tools() -> Value {
     json!([
         {
             "name": "search",
-            "description": "Search the indexed knowledge base (homelab docs, runbooks, decisions). Returns the best-matching sections, each cited as [[path#Heading]]. Use read_document to open a cited file in full.",
+            "description": "Search the indexed knowledge base (homelab docs, runbooks, decisions). Returns the best-matching sections, each cited as [[path#Heading]]. Use read_document to open a cited file in full. An optional prefix, a plain string prefix of the path like list_documents (so `systems` also matches `systems-old/...`), scopes the search to one document or a folder of them. Each document contributes one hit, unscoped or under a folder prefix; a prefix that is exactly one indexed file lifts the cap and returns that file's k best sections.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "minLength": 1, "maxLength": MAX_QUERY_CHARS },
-                    "k": { "type": "integer", "minimum": 1, "maximum": MAX_K }
+                    "k": { "type": "integer", "minimum": 1, "maximum": MAX_K },
+                    "prefix": { "type": "string", "maxLength": MAX_PATH_CHARS }
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -127,10 +128,19 @@ async fn search(app: &Arc<App>, args: &Value) -> Result<String, AppError> {
                 .ok_or_else(|| AppError::BadRequest("k must be a positive integer".into()))?,
         ),
     };
+    let prefix = match &args["prefix"] {
+        Value::Null => None,
+        v => Some(
+            v.as_str()
+                .ok_or_else(|| AppError::BadRequest("prefix must be a string".into()))?
+                .to_string(),
+        ),
+    };
     let hits = app
         .search(SearchRequest {
             query: query.to_string(),
             k,
+            prefix,
             ..Default::default()
         })
         .await?;
@@ -448,6 +458,68 @@ mod tests {
             let text = r["result"]["content"][0]["text"].as_str().unwrap();
             assert!(text.contains("must be a string"), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn search_tool_scopes_with_a_prefix_and_explains_it() {
+        let f = fixture();
+        // The schema carries the prefix, and the description explains it and the cap
+        // behaviour (#176).
+        let (_, list) = rpc(
+            &f.app,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await;
+        let tool = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "search")
+            .unwrap();
+        assert!(
+            tool["inputSchema"]["properties"]["prefix"].is_object(),
+            "{tool}"
+        );
+        let desc = tool["description"].as_str().unwrap();
+        assert!(desc.contains("prefix"), "{desc}");
+        assert!(desc.contains("cap"), "{desc}");
+
+        // A scoped call answers with the hit from the scope.
+        let (_, scoped) = rpc(
+            &f.app,
+            call(
+                2,
+                "search",
+                json!({"query":"moonraker","prefix":"systems/fabrication/"}),
+            ),
+        )
+        .await;
+        assert_eq!(scoped["result"]["isError"], false, "{scoped}");
+        let text = scoped["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("systems/fabrication/qidi#Network Placement"),
+            "{text}"
+        );
+
+        // A prefix that matches nothing is an empty answer, not a tool error.
+        let (_, none) = rpc(
+            &f.app,
+            call(
+                3,
+                "search",
+                json!({"query":"moonraker","prefix":"nowhere/"}),
+            ),
+        )
+        .await;
+        assert_eq!(none["result"]["isError"], false, "{none}");
+        assert_eq!(
+            none["result"]["content"][0]["text"],
+            "No matching documents."
+        );
+
+        // A wrong JSON type is a tool error, like list_documents'.
+        let (_, bad) = rpc(&f.app, call(4, "search", json!({"query":"x","prefix":5}))).await;
+        assert_eq!(bad["result"]["isError"], true, "{bad}");
     }
 
     #[tokio::test]
