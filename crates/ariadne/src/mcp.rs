@@ -78,7 +78,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "search",
-            "description": "Search the indexed knowledge base (homelab docs, runbooks, decisions). Returns the best-matching sections, each cited as [[path#Heading]]. Use read_document to open a cited file in full. An optional prefix, a plain string prefix of the path like list_documents (so `systems` also matches `systems-old/...`), scopes the search to one document or a folder of them. Unscoped, each document contributes one hit; with a prefix the cap is lifted and the k best sections of the scope come back.",
+            "description": "Search the indexed knowledge base (homelab docs, runbooks, decisions). Returns the best-matching sections, each cited as [[path#Heading]]. Use read_document to open a cited file in full. An optional prefix, a plain string prefix of the path like list_documents (so `systems` also matches `systems-old/...`), scopes the search to one document or a folder of them. Each document contributes one hit, unscoped or under a folder prefix; a prefix that is exactly one indexed file lifts the cap and returns that file's k best sections.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -181,19 +181,11 @@ impl SearchOptions {
     }
 
     /// Same options, restricted to indexed paths starting with `prefix` — the same plain
-    /// string prefix the file listing matches. Inside a scope the per-document cap that
-    /// keeps library-wide results spread across files does not apply: the search returns
-    /// the `k` best sections of the scope instead of one hit per document (#176).
+    /// string prefix the file listing matches. The per-document cap still applies, so a
+    /// folder scope stays spread across its files; `search` lifts it only when the prefix is
+    /// exactly one indexed file, to return that file's `k` best sections (#176).
     pub fn with_prefix(self, prefix: Option<String>) -> Self {
-        let max_per_document = match &prefix {
-            Some(_) => None,
-            None => self.max_per_document,
-        };
-        Self {
-            prefix,
-            max_per_document,
-            ..self
-        }
+        Self { prefix, ..self }
     }
 }
 
@@ -637,7 +629,11 @@ impl Index {
         if opts.rerank {
             self.rerank(query, &mut hits)?;
         }
-        if let Some(cap) = opts.max_per_document {
+        let cap = match opts.prefix.as_deref() {
+            Some(path) if store::is_indexed(&self.conn, path)? => None,
+            _ => opts.max_per_document,
+        };
+        if let Some(cap) = cap {
             hits = cap_per_key(hits, cap, |h| h.path.as_str());
         }
         hits.truncate(opts.k);
@@ -1333,6 +1329,32 @@ pub(crate) mod tests {
         assert!(
             hits.iter().all(|h| h.path.starts_with("books/")),
             "{hits:?}"
+        );
+    }
+
+    #[test]
+    fn a_folder_prefix_keeps_one_hit_per_document() {
+        let f = Fixture::new();
+        f.write(
+            "books/a.md",
+            "# A\n\n## One\n\nzebra in one\n\n## Two\n\nzebra in two\n",
+        );
+        f.write(
+            "books/b.md",
+            "# B\n\n## One\n\nzebra in b one\n\n## Two\n\nzebra in b two\n",
+        );
+        let mut idx = f.open(false);
+        idx.build().unwrap();
+
+        let hits = idx
+            .search("zebra", &scoped(Mode::Bm25, 5, "books/"))
+            .unwrap();
+        let mut paths: Vec<_> = hits.iter().map(|h| h.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            ["books/a.md", "books/b.md"],
+            "one hit per document: {hits:?}"
         );
     }
 

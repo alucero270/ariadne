@@ -54,7 +54,8 @@ end.
 
 The reranker is off unless a request asks for it, and each file contributes one hit. A `prefix`
 on `search` — the same plain path prefix `list_documents` matches — scopes the search to one
-document or a folder of them and lifts that cap, returning the best sections of the scope. Every
+document or a folder of them. A folder scope keeps one hit per file; a prefix that is exactly one
+indexed file lifts the cap and returns that file's best sections. Every
 endpoint but `/health` requires the bearer token when one is set.
 
 ## Retrieval
