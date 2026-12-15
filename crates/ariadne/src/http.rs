@@ -131,6 +131,7 @@ async fn search(
             mode: p.mode,
             rerank: p.rerank,
             expand: p.expand,
+            prefix: None,
         })
         .await?;
     Ok(Json(json!({ "results": hits })))
