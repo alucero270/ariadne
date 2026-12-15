@@ -152,6 +152,9 @@ pub struct SearchOptions {
     max_per_document: Option<usize>,
     /// Append the rest of the top hit's file, in document order, when the file is short.
     expand_file: bool,
+    /// Restrict the search to indexed paths starting with this string, like the file
+    /// listing's prefix. `None` searches the whole index.
+    prefix: Option<String>,
 }
 
 impl SearchOptions {
@@ -165,6 +168,7 @@ impl SearchOptions {
             candidates: 40,
             max_per_document: Some(1),
             expand_file: false,
+            prefix: None,
         }
     }
 
@@ -172,6 +176,22 @@ impl SearchOptions {
     pub fn with_expand_file(self, expand_file: bool) -> Self {
         Self {
             expand_file,
+            ..self
+        }
+    }
+
+    /// Same options, restricted to indexed paths starting with `prefix` — the same plain
+    /// string prefix the file listing matches. Inside a scope the per-document cap that
+    /// keeps library-wide results spread across files does not apply: the search returns
+    /// the `k` best sections of the scope instead of one hit per document (#176).
+    pub fn with_prefix(self, prefix: Option<String>) -> Self {
+        let max_per_document = match &prefix {
+            Some(_) => None,
+            None => self.max_per_document,
+        };
+        Self {
+            prefix,
+            max_per_document,
             ..self
         }
     }
@@ -268,6 +288,8 @@ const MAX_CONTEXT_CHARS: usize = 600;
 struct VectorCache {
     data_version: i64,
     ids: Vec<i64>,
+    /// Each chunk's path beside its id, so a scoped dense search can filter by prefix.
+    paths: Vec<String>,
     vectors: Vec<Vec<f32>>,
 }
 
@@ -685,6 +707,8 @@ impl Index {
     }
 
     /// Ranked chunk ids from each retriever the mode uses; empty rankings are dropped.
+    /// The options' prefix, when set, filters each retriever before it takes its
+    /// candidates, so a scope's chunks rank among themselves (#176).
     fn retrieve(
         &mut self,
         query: &str,
@@ -693,10 +717,15 @@ impl Index {
         let mut rankings = Vec::new();
         for &retriever in opts.mode.retrievers() {
             let ids = match retriever {
-                Retriever::Keyword => {
-                    store::keyword_ids(&self.conn, &fts_query(query), opts.candidates)?
+                Retriever::Keyword => store::keyword_ids(
+                    &self.conn,
+                    &fts_query(query),
+                    opts.candidates,
+                    opts.prefix.as_deref(),
+                )?,
+                Retriever::Dense => {
+                    self.dense_ids(query, opts.candidates, opts.prefix.as_deref())?
                 }
-                Retriever::Dense => self.dense_ids(query, opts.candidates)?,
             };
             if !ids.is_empty() {
                 rankings.push((retriever, ids));
@@ -705,7 +734,7 @@ impl Index {
         Ok(rankings)
     }
 
-    fn dense_ids(&mut self, query: &str, limit: usize) -> Result<Vec<i64>> {
+    fn dense_ids(&mut self, query: &str, limit: usize, prefix: Option<&str>) -> Result<Vec<i64>> {
         let Some(embedder) = &self.models.embedder else {
             return Ok(Vec::new());
         };
@@ -714,10 +743,11 @@ impl Index {
         }
         let data_version = store::data_version(&self.conn)?;
         if self.cache.as_ref().map(|c| c.data_version) != Some(data_version) {
-            let (ids, vectors) = store::vectors(&self.conn)?;
+            let (ids, paths, vectors) = store::vectors(&self.conn)?;
             self.cache = Some(VectorCache {
                 data_version,
                 ids,
+                paths,
                 vectors,
             });
         }
@@ -736,12 +766,19 @@ impl Index {
                 query_vector.len()
             );
         }
-        let mut scored: Vec<(f32, i64)> = cache
-            .vectors
-            .iter()
-            .zip(&cache.ids)
-            .map(|(v, id)| (v.iter().zip(&query_vector).map(|(a, b)| a * b).sum(), *id))
-            .collect();
+        // The prefix filter runs before the cut to `limit`, like the keyword side: a
+        // scope's chunks rank among themselves, not against the whole index (#176).
+        // starts_with is the same plain string match the file listing uses.
+        let mut scored: Vec<(f32, i64)> = Vec::new();
+        for ((id, path), vector) in cache.ids.iter().zip(&cache.paths).zip(&cache.vectors) {
+            if prefix.is_some_and(|p| !path.starts_with(p)) {
+                continue;
+            }
+            scored.push((
+                vector.iter().zip(&query_vector).map(|(a, b)| a * b).sum(),
+                *id,
+            ));
+        }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         Ok(scored.into_iter().take(limit).map(|(_, id)| id).collect())
     }
@@ -928,7 +965,11 @@ pub(crate) mod tests {
         }
 
         pub fn write(&self, rel: &str, text: &str) {
-            fs::write(self.src.path().join(rel), text).unwrap();
+            let path = self.src.path().join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, text).unwrap();
         }
     }
 
@@ -1234,6 +1275,137 @@ pub(crate) mod tests {
             .unwrap();
         let paths: HashSet<_> = capped.iter().map(|h| h.path.clone()).collect();
         assert_eq!(paths.len(), capped.len());
+    }
+
+    // #176: a prefix scopes the search to the paths it matches, with the same plain
+    // string matching the file listing uses, and lifts the per-document cap inside
+    // the scope so a scoped search returns the k best sections of the scope.
+
+    fn scoped(mode: Mode, k: usize, prefix: &str) -> SearchOptions {
+        SearchOptions::new(k, mode, false).with_prefix(Some(prefix.into()))
+    }
+
+    #[test]
+    fn a_file_path_prefix_returns_that_documents_best_sections() {
+        let f = Fixture::new();
+        f.write(
+            "books/a.md",
+            "# A\n\n## One\n\nzebra in one\n\n## Two\n\nzebra in two\n",
+        );
+        f.write("books/b.md", "# B\n\n## One\n\nzebra in b\n");
+        let mut idx = f.open(true);
+        idx.build().unwrap();
+
+        // Unscoped, the cap keeps one hit per document.
+        let unscoped = idx.search("zebra", &opts(Mode::Hybrid, 5)).unwrap();
+        let mut paths: Vec<_> = unscoped.iter().map(|h| h.path.as_str()).collect();
+        paths.sort_unstable();
+        paths.dedup();
+        assert_eq!(paths.len(), unscoped.len(), "one hit per document unscoped");
+
+        // Scoped to one file, the cap is lifted: both of its sections come back,
+        // and nothing from outside the file.
+        let hits = idx
+            .search("zebra", &scoped(Mode::Hybrid, 5, "books/a.md"))
+            .unwrap();
+        assert!(!hits.is_empty(), "the file's sections are found");
+        assert!(hits.iter().all(|h| h.path == "books/a.md"), "{hits:?}");
+        assert!(
+            hits.len() >= 2,
+            "the cap is lifted inside one document: {}",
+            hits.len()
+        );
+    }
+
+    #[test]
+    fn a_folder_prefix_returns_hits_only_under_that_folder() {
+        let f = Fixture::new();
+        f.write("books/a.md", "# A\n\n## One\n\nzebra in one\n");
+        f.write("books/b.md", "# B\n\n## One\n\nzebra in b\n");
+        f.write("books-old/c.md", "# C\n\n## One\n\nzebra in c\n");
+        let mut idx = f.open(false);
+        idx.build().unwrap();
+
+        let hits = idx
+            .search("zebra", &scoped(Mode::Bm25, 5, "books/"))
+            .unwrap();
+        assert_eq!(hits.len(), 2, "the two books under books/: {hits:?}");
+        assert!(
+            hits.iter().all(|h| h.path.starts_with("books/")),
+            "{hits:?}"
+        );
+    }
+
+    #[test]
+    fn a_plain_string_prefix_also_matches_a_sibling_directory() {
+        let f = Fixture::new();
+        f.write("books/a.md", "# A\n\n## One\n\nzebra in one\n");
+        f.write("books-old/c.md", "# C\n\n## One\n\nzebra in c\n");
+        let mut idx = f.open(false);
+        idx.build().unwrap();
+
+        // `books` is a plain string prefix here, as in list_documents: it also
+        // matches `books-old/...`.
+        let hits = idx
+            .search("zebra", &scoped(Mode::Bm25, 5, "books"))
+            .unwrap();
+        assert!(hits.iter().any(|h| h.path == "books-old/c.md"), "{hits:?}");
+        assert!(hits.iter().all(|h| h.path.starts_with("books")), "{hits:?}");
+    }
+
+    #[test]
+    fn a_prefix_that_matches_nothing_is_an_empty_result_not_an_error() {
+        let f = Fixture::new();
+        f.write("books/a.md", "# A\n\n## One\n\nzebra in one\n");
+        let mut idx = f.open(false);
+        idx.build().unwrap();
+
+        let hits = idx
+            .search("zebra", &scoped(Mode::Bm25, 5, "nowhere/"))
+            .unwrap();
+        assert!(hits.is_empty(), "{hits:?}");
+        // The same query unscoped still finds the document.
+        assert!(!idx
+            .search("zebra", &opts(Mode::Bm25, 5))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_scoped_search_finds_chunks_outside_the_global_top_candidates() {
+        let f = Fixture::new();
+        // Forty-five fillers outrank the target: the term sits in their headings
+        // (the location column carries 3x weight) and twice in each body.
+        for i in 0..45 {
+            f.write(
+                &format!("fillers/f{i:02}.md"),
+                &format!("# F{i}\n\n## Zebra chapter\n\nzebra zebra and padding words\n"),
+            );
+        }
+        f.write(
+            "books/target.md",
+            "# Target\n\n## Notes\n\nonly one zebra mention\n",
+        );
+        let mut idx = f.open(false);
+        idx.build().unwrap();
+
+        // Unscoped, the target's chunk ranks below the 40-candidate cut and never
+        // comes back.
+        let unscoped = idx
+            .search("zebra", &SearchOptions::new(5, Mode::Bm25, false))
+            .unwrap();
+        assert!(
+            unscoped.iter().all(|h| h.path != "books/target.md"),
+            "{unscoped:?}"
+        );
+
+        // Scoped to the book, the filter runs before the candidate cut, so its
+        // chunk comes back.
+        let hits = idx
+            .search("zebra", &scoped(Mode::Bm25, 5, "books/target.md"))
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "books/target.md");
     }
 
     #[test]

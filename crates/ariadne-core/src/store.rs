@@ -143,28 +143,56 @@ pub(crate) fn write_file(
 
 /// Chunk ids best-first by BM25, weighting the title/heading/path column 3x the body and the
 /// generated context 2x. An empty context column adds nothing, so scores without a
-/// contextualizer are unchanged.
-pub(crate) fn keyword_ids(conn: &Connection, fts_query: &str, limit: usize) -> Result<Vec<i64>> {
+/// contextualizer are unchanged. `prefix` restricts the match to chunks whose path starts with
+/// it, in the WHERE ahead of the LIMIT: a scoped search ranks the scope's own chunks among
+/// themselves, so chunks outside the global top `limit` still come back (#176). The substr()
+/// test is the same plain string prefix the file listing matches with starts_with.
+pub(crate) fn keyword_ids(
+    conn: &Connection,
+    fts_query: &str,
+    limit: usize,
+    prefix: Option<&str>,
+) -> Result<Vec<i64>> {
     if fts_query.is_empty() {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 ORDER BY bm25(chunks_fts, 3.0, 2.0, 1.0) LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(params![fts_query, limit as i64], |r| r.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    match prefix {
+        Some(prefix) => {
+            let mut stmt = conn.prepare(
+                "SELECT chunks_fts.rowid FROM chunks_fts \
+                 JOIN chunks ON chunks.id = chunks_fts.rowid \
+                 WHERE chunks_fts MATCH ?1 AND substr(chunks.path, 1, length(?2)) = ?2 \
+                 ORDER BY bm25(chunks_fts, 3.0, 2.0, 1.0) LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![fts_query, prefix, limit as i64], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<i64>>>()?)
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 \
+                 ORDER BY bm25(chunks_fts, 3.0, 2.0, 1.0) LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![fts_query, limit as i64], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<i64>>>()?)
+        }
+    }
 }
 
-pub(crate) fn vectors(conn: &Connection) -> Result<(Vec<i64>, Vec<Vec<f32>>)> {
-    let mut stmt = conn.prepare("SELECT id, vec FROM chunks WHERE vec IS NOT NULL ORDER BY id")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
-    let (mut ids, mut vecs) = (Vec::new(), Vec::new());
+/// The embedded chunks in id order: their ids, paths, and vectors.
+type ChunkVectors = (Vec<i64>, Vec<String>, Vec<Vec<f32>>);
+
+pub(crate) fn vectors(conn: &Connection) -> Result<ChunkVectors> {
+    let mut stmt =
+        conn.prepare("SELECT id, path, vec FROM chunks WHERE vec IS NOT NULL ORDER BY id")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let (mut ids, mut paths, mut vecs) = (Vec::new(), Vec::new(), Vec::new());
     for row in rows {
-        let (id, blob) = row?;
+        let (id, path, blob): (i64, String, Vec<u8>) = row?;
         ids.push(id);
+        paths.push(path);
         vecs.push(from_blob(&blob));
     }
-    Ok((ids, vecs))
+    Ok((ids, paths, vecs))
 }
 
 pub(crate) fn chunk(conn: &Connection, id: i64) -> Result<StoredChunk> {
