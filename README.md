@@ -47,12 +47,14 @@ end.
 ## Endpoints
 
 - `GET /health`
-- `GET /search?q=&k=&mode=hybrid|bm25|dense&rerank=true|false&expand=file|none`
+- `GET /search?q=&k=&mode=hybrid|bm25|dense&rerank=true|false&expand=file|none&prefix=`
 - `GET /documents?path=` — 404 for anything not currently indexed
 - `POST /reindex` — searches keep working while it runs
 - `POST /mcp` — JSON-RPC; tools `search` and `read_document`
 
-The reranker is off unless a request asks for it, and each file contributes one hit. Every
+The reranker is off unless a request asks for it, and each file contributes one hit. A `prefix`
+on `search` — the same plain path prefix `list_documents` matches — scopes the search to one
+document or a folder of them and lifts that cap, returning the best sections of the scope. Every
 endpoint but `/health` requires the bearer token when one is set.
 
 ## Retrieval
